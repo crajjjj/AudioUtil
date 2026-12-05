@@ -154,7 +154,8 @@ For `PlayVoiceTagged(actor, category, facts)`:
 4. The top pool's own **shuffle bag** picks the file (no repeats until that
    pool's deck empties) — but it **leads, it does not monopolize**. When its
    deck runs out it yields one line to the pool below and is reshuffled to
-   lead again. See [Running out of lines](#running-out-of-lines).
+   lead again. See [Running out of lines](#running-out-of-lines), and
+   [Sharing the lines](#sharing-the-lines-best_weight) for the per-slot alternative.
 
 Worked example, against the folder above:
 
@@ -206,6 +207,109 @@ single clip `angry` gets you that clip roughly every other angry line, not that
 clip forever. Recording two or three per pool is still much better. With
 [`voice_log`](config/reference.md#general) on, a yielded draw is marked `v` in
 the pool column, so you can see which of your pools are being padded out.
+
+### Sharing the lines (`best_weight`)
+
+The ladder plays the best pool's whole deck between each lower line, and the
+best pool is usually the most specific, so the smallest. A busy scene (a line
+every few seconds) hears that pool over and over while dozens of lines further
+down, all true for the scene, wait their turn one at a time.
+
+A pack can weigh the lines instead. The setting lives on the pack's own
+`[[slot]]` in its own overlay file, so every pack chooses for itself. The
+example uses a consumer mod's vocabulary (SLO VE: axes `mood`, `intensity`,
+`climax` and the token `creature`); use your own `[tags]` names:
+
+```toml
+[[slot]]
+id = "F1"
+path = 'Sound\fx\MyMod\F1'
+best_weight = 2
+mix_keep = ["mood", "intensity", "climax", "creature"]
+```
+
+Both keys are needed: `best_weight` without `mix_keep` is warned
+(`best_weight needs mix_keep - ladder kept`) and the slot keeps the ladder, so
+mixing is always the pack's explicit choice. `mix_keep = []` mixes every
+qualifying pool, on purpose.
+
+Now every line of the best pool is **twice as likely** as every line of **one
+shuffle bag** over the lower qualifying pools that carry all of the best pool's
+`mix_keep` tokens. The weight is per line, so the best pool's share of draws
+follows its size: `w x best / (w x best + bag)`.
+
+| best pool | bag | best pool's share (`best_weight = 2`) | each best line returns about every |
+|---|---|---|---|
+| 4 lines | 40 | 17% | 24 lines |
+| 10 lines | 40 | 33% | 30 lines |
+| 30 lines | 40 | 60% | 50 lines |
+
+A small best pool keeps its per-line edge without looping its few lines; a big
+one leads most of the scene. At `w = 2` a bag line plays half as often as a
+best line.
+
+- The **best pool** plays from its own deck.
+- The **bag** plays every one of its lines once, in random order, before any of
+  them repeats, while the scene's facts stay the same (decks belong to the pools
+  and are shared, so a request with other facts can refill a pool sooner). All
+  of its pools refill together once the whole bag has run dry. Inside the bag every line is equally likely, so rank stops mattering below the
+  best pool: a big generic pool in the bag plays more than a small specific one.
+
+Start at `2`. If the same few lines still loop, lower it; if lines that are
+too generic creep in, raise it (`3` = each best line three times as likely) or
+add axes to `mix_keep`. `1` treats every qualifying line alike. With no lower pool in
+the bag the best pool plays alone. When the best pool's deck runs out it gives
+one draw to the bag before it reshuffles, so its last line never plays twice in
+a row. The split uses file counts, not lines left, so it does not drift as
+decks run down.
+
+`mix_keep` is what keeps the tone. A pool with no mood tag qualifies in every
+mood, so without it a `victim` request would mix in the willing lines; with
+`"mood"` kept, a `victim` best pool only mixes with other `victim` pools, while
+the act details (hole, implement, partner) may still be less specific. A kept
+axis therefore also drops every pool with no token on it: in a `victim` scene
+the mood-less pools stay out of the bag even though they qualify. A name in
+`mix_keep` is looked up as an axis first, then as a token, so if a vocabulary
+spells an axis and a token the same, the list means the whole axis.
+
+When `mix_keep` leaves a best pool of fewer than 4 lines with nothing to mix
+in, that pool plays alone with no yield and loops. The roster in
+`AudioUtil.log` warns about each such category (`... leaves nothing to mix in -
+it loops alone`); record more lines for it or keep fewer axes.
+
+The kept tokens are the **best pool's**, not the request's. If the best pool has
+none of them (a `victim` request in a category with no `victim` pool), nothing
+constrains the bag and every qualifying pool joins it, the untagged floor
+included. Ship a pool for every mood you care about in the busy categories.
+
+```
+facts: victim intense rcv vaginal cock      mix_keep: mood, intensity
+
+   pool                          ladder        best_weight
+   victim intense rcv vaginal    leads         w per line, own deck
+   victim intense rcv            1 per round   in the bag
+   victim intense                rarely        in the bag
+   intense rcv vaginal           rarely        out (no victim)
+   (untagged)                    rarely        out
+```
+
+Reshuffles are spaced in a `best_weight` slot. When a pool reshuffles, the
+`(n-1)/2` lines it played last cannot open the new pass; the rest is an
+ordinary shuffle. So at least that many other lines of the pool play between
+two plays of a line (7 or 8 lines: at least 3 others), and both the order and
+the opening lines change every pass. A pool whose next line is the one just
+played (a 1-line pool right after a refill) gives the draw to another pool; if
+there is no other, the line repeats. This applies to every
+request in the slot, including untagged ones and categories with a single
+qualifying pool. Ladder slots keep the plain reshuffle. With `voice_log` on, a
+line from below the best pool is marked `v`, as a yielded one is. Decks and the
+last-played line are per folder, shared by every speaker on that slot.
+
+The setting belongs to the slot that answers: a request that falls through to
+the slot's `fallback` or `gag_slot` follows that slot's own `best_weight`. The
+keys only work inside a `[[slot]]` (anywhere else they are warned and ignored),
+and an AudioUtil without `best_weight` ignores them and plays the ladder, so a
+pack can ship them safely.
 
 ## 4. The natives
 

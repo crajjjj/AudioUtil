@@ -25,6 +25,10 @@ namespace FolderCache
 		// table cannot spin, and the visited set already breaks true cycles.
 		constexpr int kMaxCategoryFallbackHops = 8;
 
+		// best_weight roster check: a best pool under this many lines with nothing in
+		// its bag loops (LogRoster warns)
+		constexpr std::size_t kThinBestPool = 4;
+
 		// one shuffle-bag of files sharing an effective tag set. pools[0] of every
 		// Folder is the UNTAGGED pool (tags == 0) — the always-valid floor a
 		// legacy (facts = 0) call draws from; tagged pools only qualify when the
@@ -35,11 +39,13 @@ namespace FolderCache
 			std::vector<std::string> files;  // data-relative paths
 			std::vector<std::size_t> deck;   // shuffled indices, consumed from the back
 			std::size_t              lastPlayed = SIZE_MAX;
+			std::vector<std::size_t> pass;   // best_weight only: the last full deck, in deal order (RefillDeckSpaced)
 		};
 
 		struct Folder
 		{
 			std::vector<Pool> pools;  // invariant: pools[0] exists and has tags == 0
+			std::string       lastFile;  // best_weight only: the line this folder played last (PickMixed)
 
 			// this folder in its authored spelling: the TOML category key, the on-disk
 			// folder name for a scanned category, the [sfx] name, or the data-relative
@@ -87,6 +93,15 @@ namespace FolderCache
 		std::unordered_map<std::string, bool>        g_missLogged;
 		std::mutex   g_lock;
 		std::mt19937 g_rng{ std::random_device{}() };
+		// normalized slot id -> its mix_keep mask and best_weight, for slots that set
+		// best_weight (absent = the ladder). Folder keys are "normslot/category", so
+		// PickNext finds a folder's slot by the key's prefix.
+		struct MixRule
+		{
+			Tags::Mask keep{ 0 };
+			float      bestWeight{ 0.0f };
+		};
+		std::unordered_map<std::string, MixRule> g_mix;
 
 		// path -> narrow string via the ANSI codepage. path::string() THROWS
 		// std::system_error on a character the codepage cannot express (one
@@ -377,6 +392,27 @@ namespace FolderCache
 		g_folders.clear();
 		g_resolveCache.clear();
 		g_missLogged.clear();
+		g_mix.clear();
+		for (const auto& slot : settings->slots) {
+			if (!slot.bestWeight || !slot.mixKeep) {  // no mix_keep = no mixing (Config warned)
+				continue;
+			}
+			const auto id = Config::Normalize(slot.id);
+			if (id == "sfx" || id == "dir") {  // [sfx] and PlayFolder keys use these prefixes; they stay flat
+				logger::warn("Slot {}: best_weight ignored - '{}' is a reserved folder prefix", slot.id, id);
+				continue;
+			}
+			Tags::Mask keep = 0;
+			for (const auto& name : *slot.mixKeep) {
+				const auto m = Tags::MaskOf(name);
+				if (!m) {
+					logger::warn("Slot {}: mix_keep '{}' is neither a [tags] axis nor a token - ignored, so the bag is not filtered on it", slot.id, name);
+				}
+				keep |= m;
+			}
+			g_mix[id] = { keep, *slot.bestWeight };
+			logger::info("Slot {}: best_weight {}, keep [{}]", slot.id, *slot.bestWeight, Tags::Describe(keep));
+		}
 
 		std::size_t voiceFolders = 0;
 		for (const auto& slot : settings->slots) {
@@ -675,8 +711,10 @@ namespace FolderCache
 		logger::info("Slots ({}):", a_settings.slots.size());
 		for (const auto& slot : a_settings.slots) {
 			const auto prefix = Config::Normalize(slot.id) + "/";
+			const auto mix = g_mix.find(Config::Normalize(slot.id));
 			std::vector<std::string> cats;      // "moan(12)"
 			std::vector<std::string> tagLines;  // per-category tagged-pool detail
+			std::vector<std::string> loops;     // best_weight: thin best pools mix_keep leaves alone
 			std::size_t totalFiles = 0;
 			for (const auto& [key, folder] : g_folders) {
 				if (key.starts_with(prefix)) {
@@ -694,6 +732,30 @@ namespace FolderCache
 							}
 						}
 						tagLines.push_back(std::move(line));
+					}
+					if (mix != g_mix.end()) {
+						for (const auto& best : folder.pools) {
+							if (best.files.empty() || best.files.size() >= kThinBestPool) {
+								continue;
+							}
+							// as the best pool under its own tags as facts, the pools below
+							// it are its subsets; warn when some exist but mix_keep drops all
+							// (richer facts can qualify more, so this is the narrowest case)
+							const Tags::Mask keep = best.tags & mix->second.keep;
+							bool lower = false, kept = false;
+							for (const auto& pool : folder.pools) {
+								if (&pool != &best && !pool.files.empty() && Tags::Qualifies(pool.tags, best.tags)) {
+									lower = true;
+									kept |= (pool.tags & keep) == keep;
+								}
+							}
+							if (lower && !kept) {
+								loops.push_back(std::format("Slot {} category '{}': best pool [{}] has {} line(s) and mix_keep [{}] "
+															"leaves nothing to mix in - it loops alone",
+									slot.id, key.substr(prefix.size()), Tags::Describe(best.tags), best.files.size(),
+									Tags::Describe(keep)));
+							}
+						}
 					}
 				}
 			}
@@ -753,6 +815,10 @@ namespace FolderCache
 			}
 			for (const auto& tagLine : tagLines) {
 				logger::info("{}", tagLine);
+			}
+			std::sort(loops.begin(), loops.end());
+			for (const auto& loop : loops) {
+				logger::warn("{}", loop);
 			}
 		}
 
@@ -1003,6 +1069,145 @@ namespace FolderCache
 		}
 	}
 
+	namespace
+	{
+		// best_weight only (the ladder keeps RefillDeck): a refill with a cooldown. RefillDeck
+		// alone keeps just the last clip off the top, so a line from the end of one pass
+		// can open the next one two draws later. Here the c = (n-1)/2 lines dealt LAST in
+		// the previous pass may not be among the first c dealt in the new one; everything
+		// else is a uniform shuffle. c stays below n/2 on purpose: the n - c lines allowed
+		// to open always outnumber the c opening slots, so the opening set is drawn fresh
+		// every pass (c = n/2 on an even pool left exactly c candidates, so the same half
+		// opened every pass forever). At least c other lines of the pool play between two
+		// plays of a line.
+		void RefillDeckSpaced(Pool& a_pool)
+		{
+			const std::size_t n = a_pool.files.size();
+			const std::size_t c = n > 0 ? (n - 1) / 2 : 0;
+			if (c == 0 || a_pool.pass.size() != n) {  // first fill, or too few lines to space
+				RefillDeck(a_pool);
+				a_pool.pass = a_pool.deck;
+				return;
+			}
+			// recent by PATH, not index: a clip listed twice (deliberate weighting) must not
+			// slip back in through its second entry
+			std::unordered_set<std::string> recent;
+			for (std::size_t i = 0; i < c; ++i) {
+				recent.insert(a_pool.files[a_pool.pass[i]]);  // consumed from the back: the front was dealt last
+			}
+			std::vector<std::size_t> fresh, rest;
+			for (std::size_t i = 0; i < n; ++i) {
+				(recent.contains(a_pool.files[i]) ? rest : fresh).push_back(i);
+			}
+			const std::size_t k = (std::min)(c, fresh.size());  // duplicates can leave fewer fresh lines
+			std::shuffle(fresh.begin(), fresh.end(), g_rng);
+			// the deck is dealt from the back: its last k cards are k fresh lines, the
+			// rest (recent + remaining fresh) are shuffled in front of them
+			rest.insert(rest.end(), fresh.begin() + static_cast<std::ptrdiff_t>(k), fresh.end());
+			std::shuffle(rest.begin(), rest.end(), g_rng);
+			rest.insert(rest.end(), fresh.begin(), fresh.begin() + static_cast<std::ptrdiff_t>(k));
+			a_pool.deck = std::move(rest);
+			a_pool.pass = a_pool.deck;
+		}
+
+		// best_weight. Each line of the best pool (ladder.front()) is a_bestWeight times as
+		// likely as each line of the bag below, so the best pool takes
+		// w*n_best / (w*n_best + n_bag) of the draws (by file counts, not cards left, so the
+		// split does not drift as decks run down): a big best pool leads, a small one keeps
+		// its per-line edge without looping its few lines. It plays from its own deck; when
+		// that deck runs out it yields one draw to the bag before it reshuffles, as on the
+		// ladder, so its last line never plays twice in a row.
+		// The other draws come from ONE bag over every lower qualifying pool whose tags
+		// hold ALL of the best pool's a_keep tokens, so a line never changes the scene's
+		// tone (a victim scene keeps victim pools, a creature scene creature ones) while
+		// the act details (hole, implement, partner, beast) may be less specific. A bag
+		// draw picks a pool with chance proportional to the lines it has left, which
+		// makes every remaining line equally likely, and the pools refill only once
+		// every pool in the bag has run dry: no lower line repeats until all of them
+		// were heard. With no lower pool in the bag the best pool plays alone. Refills
+		// are spaced (RefillDeckSpaced), and a pool whose next card is the line this
+		// folder just played (a 1-line pool right after a refill) sits the draw out
+		// unless nothing else is left, so no line plays twice in a row. Decks stay per
+		// pool, shared with every other request.
+		std::string PickMixed(Folder& a_folder, const std::vector<Pool*>& a_ladder, Tags::Mask a_keep,
+			float a_bestWeight, Tags::Mask* a_poolTags, bool* a_descended)
+		{
+			Pool* const      best = a_ladder.front();
+			const Tags::Mask keep = best->tags & a_keep;
+			std::vector<Pool*> bag;
+			for (Pool* pool : a_ladder) {
+				if ((pool->tags & keep) == keep) {
+					bag.push_back(pool);
+				}
+			}
+			if (bag.size() > 1) {  // bag[0] is the best pool
+				const bool   drained = best->deck.empty() && best->lastPlayed != SIZE_MAX;
+				const double wBest = static_cast<double>(a_bestWeight) * static_cast<double>(best->files.size());
+				double       nBag = 0.0;
+				for (std::size_t i = 1; i < bag.size(); ++i) {
+					nBag += static_cast<double>(bag[i]->files.size());
+				}
+				if (!drained && std::uniform_real_distribution<double>{ 0.0, 1.0 }(g_rng) < wBest / (wBest + nBag)) {
+					bag.resize(1);
+				} else {
+					if (drained) {
+						RefillDeckSpaced(*best);
+					}
+					bag.erase(bag.begin());
+				}
+			}
+			// a pool never drawn from has an empty deck but a full hand of lines
+			const auto left = [](const Pool* a_pool) {
+				return a_pool->deck.empty() && a_pool->lastPlayed == SIZE_MAX ? a_pool->files.size() : a_pool->deck.size();
+			};
+			std::size_t total = 0;
+			for (const Pool* pool : bag) {
+				total += left(pool);
+			}
+			if (total == 0) {  // every line in the bag heard: a new round
+				for (Pool* pool : bag) {
+					RefillDeckSpaced(*pool);
+				}
+			}
+			// weigh each pool by the lines it has left, skipping a pool whose next card is
+			// the line just played - unless that leaves nothing to draw
+			const auto repeats = [&](const Pool* a_pool) {
+				return !a_pool->deck.empty() && a_pool->files[a_pool->deck.back()] == a_folder.lastFile;
+			};
+			total = 0;
+			for (const Pool* pool : bag) {
+				total += repeats(pool) ? 0 : left(pool);
+			}
+			const bool avoid = total > 0;
+			const auto weight = [&](const Pool* a_pool) { return avoid && repeats(a_pool) ? 0 : left(a_pool); };
+			if (!avoid) {
+				for (const Pool* pool : bag) {
+					total += left(pool);
+				}
+			}
+			auto r = std::uniform_int_distribution<std::size_t>{ 0, total - 1 }(g_rng);
+			Pool* draw = bag.back();
+			for (Pool* pool : bag) {
+				if (r < weight(pool)) {
+					draw = pool;
+					break;
+				}
+				r -= weight(pool);
+			}
+			if (draw->deck.empty()) {  // its first draw
+				RefillDeckSpaced(*draw);
+			}
+			if (a_poolTags) {
+				*a_poolTags = draw->tags;
+			}
+			if (a_descended) {
+				*a_descended = draw != best;  // the voice log's "v": a line from below the best pool
+			}
+			a_folder.lastFile = DrawFrom(*draw);
+			return a_folder.lastFile;
+		}
+	}
+
 	std::string PickNext(const std::string& a_folderKey, Tags::Mask a_facts,
 		Tags::Mask* a_poolTags, bool* a_descended)
 	{
@@ -1043,6 +1248,18 @@ namespace FolderCache
 			}
 			return std::popcount(a_lhs->tags) > std::popcount(a_rhs->tags);
 		});
+
+		// best_weight (opt-in per slot): each best-pool line weighted w against each line of
+		// one no-repeat bag over the lower qualifying pools that carry all of the best
+		// pool's mix_keep tokens (its tone: mood, intensity...). See PickMixed. A single
+		// qualifying pool goes there too, for the spaced refills.
+		{
+			const auto slash = a_folderKey.find('/');
+			const auto mix = slash == std::string::npos ? g_mix.end() : g_mix.find(a_folderKey.substr(0, slash));
+			if (mix != g_mix.end()) {
+				return PickMixed(it->second, ladder, mix->second.keep, mix->second.bestWeight, a_poolTags, a_descended);
+			}
+		}
 
 		// The best pool LEADS, but it does not hold the category hostage. It used to:
 		// whichever pool scored highest won every draw forever, so a one-line pool

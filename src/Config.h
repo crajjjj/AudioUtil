@@ -54,6 +54,22 @@ namespace Config
 		// FACTS a call carries, not on this label; a consumer mod sets it and gates
 		// its own category/fact emission on it. Empty/unset = "A".
 		std::string variation;  // "A", "B" or "D"; default "A"
+
+		// optional per-slot pool picking (docs/tags.md "Sharing the lines"). Unset (default)
+		// = the ladder: the best pool leads and yields one line when its deck runs out, as
+		// always. Set (> 0) = each line of the best pool is that many times as likely as
+		// each line of ONE no-repeat bag over every lower qualifying pool that shares the
+		// best pool's mixKeep tokens, so the best pool's share of draws is
+		// w*n_best / (w*n_best + n_bag) and grows with its size; every request in the slot
+		// (untagged and single-pool ones too) also gets spaced reshuffles. Opt-in per slot:
+		// a pack that never sets it, and every other slot, keeps the ladder.
+		std::optional<float> bestWeight;
+		// with bestWeight: axis names or single tokens (normalized) a lower pool must share
+		// with the best pool to join the bag, e.g. ["mood", "intensity", "climax",
+		// "creature"]: a pool missing one the best pool has stays out. Mixing is the
+		// author's explicit choice: unset = no mixing (bestWeight is warned and the
+		// ladder kept), [] = every qualifying pool joins, on purpose.
+		std::optional<std::vector<std::string>> mixKeep;
 	};
 
 	// a plugin + local form id reference, resolved to a live form at load

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <filesystem>
 #include <format>
 #include <vector>
@@ -163,6 +164,17 @@ namespace Config
 	// resolution/category maps, and the [gag]/[tongue] keywords/items).
 	void MergeFile(Settings* settings, const toml::table& root, bool a_isBase)
 	{
+		// best_weight / mix_keep are per [[slot]]; anywhere else TOML parses them fine and
+		// nothing reads them, so say so (a pack once set them under [lipsync], silently)
+		for (auto&& [name, node] : root) {
+			const auto* table = node.as_table();
+			for (const char* key : { "best_weight", "mix_keep" }) {
+				if (table ? table->contains(key) : name.str() == key) {
+					logger::warn("{}{}{}: {} is a [[slot]] setting - ignored here", table ? "[" : "", name.str(),
+						table ? "]" : "", key);
+				}
+			}
+		}
 		if (const auto* general = root["general"].as_table()) {
 			if (!a_isBase) {
 				logger::warn("[general] in an overlay is ignored — globals come only from the base AudioUtil.toml");
@@ -434,6 +446,33 @@ namespace Config
 				const char varC = var.empty() ? 'a' :
 					static_cast<char>(std::tolower(static_cast<unsigned char>(var[0])));
 				slot.variation = varC == 'b' ? "B" : varC == 'd' ? "D" : "A";
+				// best_weight: set = each best-pool line is that many times as likely as each
+				// line in the no-repeat bag of lower pools sharing its mix_keep tokens; unset = ladder.
+				if (const auto weight = (*table)["best_weight"].value<double>(); weight && std::isfinite(*weight) && *weight > 0.0) {
+					slot.bestWeight = static_cast<float>(*weight);
+				} else if (table->contains("best_weight")) {
+					logger::warn("Slot {}: best_weight must be a finite number above 0 - ladder kept", slot.id);
+				}
+				if (const auto* keep = (*table)["mix_keep"].as_array()) {
+					slot.mixKeep.emplace();
+					for (const auto& k : *keep) {
+						if (const auto name = k.value<std::string>()) {
+							slot.mixKeep->push_back(Normalize(*name));
+						} else {
+							logger::warn("Slot {}: mix_keep entries must be strings - one ignored, so the bag is not filtered on it", slot.id);
+						}
+					}
+				} else if (table->contains("mix_keep")) {
+					// a bare string would leave the bag unfiltered (wrong tone), so say so
+					logger::warn("Slot {}: mix_keep must be a list, e.g. [\"mood\"] - ladder kept", slot.id);
+				}
+				// unset mix_keep = no mixing: the safe reading of a forgotten list
+				if (slot.bestWeight && !table->contains("mix_keep")) {
+					logger::warn("Slot {}: best_weight needs mix_keep - ladder kept", slot.id);
+				}
+				if (!slot.bestWeight && table->contains("mix_keep")) {
+					logger::warn("Slot {}: mix_keep does nothing without best_weight", slot.id);
+				}
 				// sex: 'F' female, 'A' all/any (sex-neutral: creatures, sfx pools), else
 				// 'M' male (the default). First letter only, case-insensitive.
 				const auto sex = (*table)["sex"].value_or(""s);

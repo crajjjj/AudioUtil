@@ -36,6 +36,9 @@ path = 'Sound\fx\MyMod\F1'
 # fallback = "F0"      # optional: another slot consulted per-category when this
                        #           one resolves nothing (chains up to 4 hops)
 # gag_slot = "F1gag"   # optional: muffled slot used when the speaker is gagged
+# best_weight = 2       # optional: each best tag-pool line 2x as likely as each lower line (docs/tags.md)
+# mix_keep = ["mood"]   # required with best_weight: [tags] axes/tokens a lower pool must share
+                       #           with the best pool; [] = mix every qualifying pool
 # variation = "B"      # optional schema label read back via GetSlotVariation:
                        #           "A" (default), "B" or "D" (first letter, any
                        #           case). AudioUtil doesn't interpret it - only
